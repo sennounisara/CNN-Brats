@@ -164,7 +164,8 @@ def clear_memory():
     """Clear GPU memory and force garbage collection with error handling"""
     import gc
     try:
-        if torch.cuda.is_available():
+        # Only try CUDA operations if CUDA is actually working
+        if torch.cuda.is_available() and not Config.FORCE_CPU:
             # Try to clear cache with error handling
             try:
                 torch.cuda.empty_cache()
@@ -179,6 +180,10 @@ def clear_memory():
             # Force garbage collection
             gc.collect()
             print("✓ Memory cleared")
+        else:
+            # CPU mode - just do garbage collection
+            gc.collect()
+            print("✓ Memory cleared (CPU mode)")
     except Exception as e:
         print(f"⚠️ Warning: Memory clearing failed: {e}")
         # Fallback to basic garbage collection
@@ -186,14 +191,20 @@ def clear_memory():
 
 def get_memory_info():
     """Get current GPU memory information"""
-    if torch.cuda.is_available():
-        allocated = torch.cuda.memory_allocated() / 1024**3
-        reserved = torch.cuda.memory_reserved() / 1024**3
-        total = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        free = total - allocated
-        print(f"GPU Memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, Free: {free:.2f}GB, Total: {total:.2f}GB")
-        return allocated, reserved, total, free
-    return 0, 0, 0, 0
+    try:
+        if torch.cuda.is_available() and not Config.FORCE_CPU:
+            allocated = torch.cuda.memory_allocated() / 1024**3
+            reserved = torch.cuda.memory_reserved() / 1024**3
+            total = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            free = total - allocated
+            print(f"GPU Memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, Free: {free:.2f}GB, Total: {total:.2f}GB")
+            return allocated, reserved, total, free
+        else:
+            print("CPU mode - GPU memory info not available")
+            return 0, 0, 0, 0
+    except Exception as e:
+        print(f"⚠️ Warning: Could not get memory info: {e}")
+        return 0, 0, 0, 0
 
 def set_seed(seed=42):
     """Set random seeds for reproducibility with CUDA error handling"""
@@ -201,7 +212,7 @@ def set_seed(seed=42):
     np.random.seed(seed)
     torch.manual_seed(seed)
     
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and not Config.FORCE_CPU:
         try:
             # Reset CUDA state first
             reset_cuda()
@@ -218,7 +229,7 @@ def set_seed(seed=42):
             print(f"⚠️ Warning: Failed to set CUDA seeds: {e}")
             print("Continuing with CPU-only seeding...")
     else:
-        print("CUDA not available, using CPU-only seeding")
+        print("CPU mode - using CPU-only seeding")
 
 def setup_directories():
     """Create necessary directories"""
@@ -897,8 +908,20 @@ class BraTSTrainer:
         self.criterion = self.criterion.to(device)
         print(f"✓ Loss function moved to device: {device}")
         
-        # Mixed precision
-        self.scaler = GradScaler() if Config.MIXED_PRECISION else None
+        # Mixed precision - only use if CUDA is working
+        if Config.MIXED_PRECISION and torch.cuda.is_available() and not Config.FORCE_CPU:
+            try:
+                self.scaler = GradScaler()
+                print("✓ Mixed precision enabled")
+            except Exception as e:
+                print(f"⚠️ Warning: Mixed precision failed: {e}")
+                self.scaler = None
+        else:
+            self.scaler = None
+            if Config.FORCE_CPU:
+                print("Mixed precision disabled (CPU mode)")
+            else:
+                print("Mixed precision disabled (CUDA not available)")
         
         # Training history
         self.train_losses = []
@@ -960,7 +983,7 @@ class BraTSTrainer:
             self.optimizer.zero_grad()
             
             if self.scaler:
-                with autocast():
+                with autocast(device_type='cuda' if torch.cuda.is_available() and not Config.FORCE_CPU else 'cpu'):
                     outputs = self.model(images)
                     loss = self.criterion(outputs, labels)
                 
@@ -1053,7 +1076,7 @@ class BraTSTrainer:
                     labels = torch.clamp(labels, 0, 4)
                 
                 if self.scaler:
-                    with autocast():
+                    with autocast(device_type='cuda' if torch.cuda.is_available() and not Config.FORCE_CPU else 'cpu'):
                         outputs = self.model(images)
                         loss = self.criterion(outputs, labels)
                 else:
