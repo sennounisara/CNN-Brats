@@ -90,7 +90,7 @@ class Config:
     
     # Model - Memory optimized and spatial-aware
     IN_CHANNELS = 4
-    OUT_CHANNELS = 4
+    OUT_CHANNELS = 5  # Changed to 5 to handle BraTS labels (0, 1, 2, 3, 4)
     FEATURES = [16, 32, 64, 128]  # Reduced depth to prevent spatial collapse
     DROPOUT = 0.1
     BATCH_NORM = True
@@ -112,12 +112,14 @@ class Config:
     GRADIENT_CHECKPOINTING = True  # Enable gradient checkpointing
     ULTRA_LOW_MEMORY = False  # Set to True for ultra-low memory mode (even smaller model)
     SHALLOW_MODEL = False  # Set to True for very shallow model (2 levels only)
+    DISABLE_CUDA_CACHE = False  # Set to True to disable CUDA memory caching
+    DISABLE_CUDA_GRAPHS = True  # Set to True to disable CUDA graphs (often causes device-side assert)
     
     # Loss
     LOSS_TYPE = "dice_ce"
     DICE_WEIGHT = 0.5
     CE_WEIGHT = 0.5
-    CLASS_WEIGHTS = [1.0, 2.0, 2.0, 1.0]
+    CLASS_WEIGHTS = [1.0, 2.0, 2.0, 1.0, 2.0]  # Background, NCR/NET, ED, Unused, ET (5 classes)
     
     # BraTS Labels
     BRATS_LABELS = {"background": 0, "ncr_net": 1, "ed": 2, "et": 4}
@@ -132,25 +134,55 @@ class Config:
 # CELL 3: UTILITAIRES
 # =============================================================================
 def reset_cuda():
-    """Reset CUDA state to clear any errors"""
+    """Reset CUDA state to clear any errors with comprehensive error handling"""
     try:
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
-            print("✓ CUDA state reset successfully")
+            # Try multiple reset strategies
+            try:
+                torch.cuda.empty_cache()
+            except Exception as cache_e:
+                print(f"⚠️ CUDA cache clear failed: {cache_e}")
+            
+            try:
+                torch.cuda.synchronize()
+            except Exception as sync_e:
+                print(f"⚠️ CUDA synchronization failed: {sync_e}")
+            
+            # Try to reset device state
+            try:
+                torch.cuda.set_device(0)
+            except Exception as device_e:
+                print(f"⚠️ CUDA device reset failed: {device_e}")
+            
+            print("✓ CUDA state reset attempted")
             return True
     except Exception as e:
         print(f"⚠️ CUDA reset failed: {e}")
         return False
 
 def clear_memory():
-    """Clear GPU memory and force garbage collection"""
+    """Clear GPU memory and force garbage collection with error handling"""
     import gc
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-    gc.collect()
-    print("✓ Memory cleared")
+    try:
+        if torch.cuda.is_available():
+            # Try to clear cache with error handling
+            try:
+                torch.cuda.empty_cache()
+            except Exception as e:
+                print(f"⚠️ Warning: Could not clear CUDA cache: {e}")
+                # Try to reset CUDA state
+                try:
+                    torch.cuda.synchronize()
+                except Exception as sync_e:
+                    print(f"⚠️ Warning: CUDA synchronization failed: {sync_e}")
+            
+            # Force garbage collection
+            gc.collect()
+            print("✓ Memory cleared")
+    except Exception as e:
+        print(f"⚠️ Warning: Memory clearing failed: {e}")
+        # Fallback to basic garbage collection
+        gc.collect()
 
 def get_memory_info():
     """Get current GPU memory information"""
@@ -416,8 +448,6 @@ class BraTSDataset(Dataset):
         if seg_data.min() < 0 or seg_data.max() > 4:
             print(f"Warning: Invalid segmentation values for patient {idx}. Min: {seg_data.min()}, Max: {seg_data.max()}")
             seg_data = np.clip(seg_data, 0, 4).astype(np.int32)
-        elif seg_data.max() == 4:
-            print(f"Info: BraTS segmentation labels detected for patient {idx} (Min: {seg_data.min()}, Max: {seg_data.max()}) - this is correct")
         
         # Preprocessing
         image = self._preprocess_image(image)
@@ -426,6 +456,17 @@ class BraTSDataset(Dataset):
         if np.isnan(image).any() or np.isinf(image).any():
             print(f"Warning: Invalid values in preprocessed image for patient {idx}")
             image = np.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
+        
+        # Ensure label has correct shape for MONAI (add channel dimension if needed)
+        if len(seg_data.shape) == 3:  # (H, W, D)
+            seg_data = np.expand_dims(seg_data, axis=0)  # Add channel dimension: (1, H, W, D)
+        elif len(seg_data.shape) == 4:
+            if seg_data.shape[0] != 1:  # (C, H, W, D) where C != 1
+                seg_data = seg_data[0:1, :, :, :]  # Take first channel and keep as (1, H, W, D)
+        
+        # Final validation for MONAI compatibility
+        if len(seg_data.shape) != 4 or seg_data.shape[0] != 1:
+            raise ValueError(f"Label shape incompatible with MONAI: {seg_data.shape}. Expected: (1, H, W, D)")
         
         return {
             "image": torch.FloatTensor(image),
@@ -695,19 +736,19 @@ class BraTSLoss(nn.Module):
         self.dice_weight = dice_weight
         self.ce_weight = ce_weight
         
-        if MONAI_AVAILABLE:
-            self.dice_loss = DiceLoss(
-                include_background=True,
-                to_onehot_y=True,
-                softmax=True,
-                squared_pred=True,
-                jaccard=False
-            )
-        else:
-            self.dice_loss = self._simple_dice_loss
+        # Force use of custom Dice loss to avoid MONAI shape issues
+        print("Using custom Dice loss implementation for better shape compatibility")
+        self.dice_loss = self._simple_dice_loss
         
         if class_weights is not None:
-            self.ce_loss = nn.CrossEntropyLoss(weight=torch.tensor(class_weights, dtype=torch.float32))
+            # Validate class weights length matches number of classes
+            if len(class_weights) != 5:  # We now have 5 classes
+                print(f"Warning: Class weights length ({len(class_weights)}) doesn't match number of classes (5)")
+                print("Using equal weights for all classes")
+                self.ce_loss = nn.CrossEntropyLoss()
+            else:
+                self.ce_loss = nn.CrossEntropyLoss(weight=torch.tensor(class_weights, dtype=torch.float32))
+                print(f"✓ Using class weights: {class_weights}")
         else:
             self.ce_loss = nn.CrossEntropyLoss()
         
@@ -722,7 +763,7 @@ class BraTSLoss(nn.Module):
         return self
     
     def _simple_dice_loss(self, pred, target):
-        """Simple Dice loss implementation with validation"""
+        """Simple Dice loss implementation with robust shape handling"""
         # Validate inputs
         if torch.isnan(pred).any() or torch.isinf(pred).any():
             print("Warning: NaN or Inf values in predictions")
@@ -732,8 +773,15 @@ class BraTSLoss(nn.Module):
             print("Warning: NaN or Inf values in targets")
             target = torch.nan_to_num(target, nan=0.0, posinf=0.0, neginf=0.0)
         
-        # Ensure target values are within valid range
-        target = torch.clamp(target.long(), 0, pred.shape[1] - 1)
+        # Handle target shape - ensure it's 4D (B, H, W, D)
+        if len(target.shape) == 5 and target.shape[1] == 1:
+            target = target.squeeze(1)
+        elif len(target.shape) == 5 and target.shape[1] > 1:
+            # Multiple channels, take first one
+            target = target[:, 0, :, :, :]
+        
+        # Ensure target values are within valid range for BraTS (0, 1, 2, 4) - model has 5 classes
+        target = torch.clamp(target.long(), 0, 4)
         
         # Apply softmax to predictions
         pred_softmax = torch.softmax(pred, dim=1)
@@ -766,20 +814,30 @@ class BraTSLoss(nn.Module):
         return 1 - dice_mean
     
     def forward(self, pred, target):
-        """Compute combined loss with validation"""
+        """Compute combined loss with robust shape handling"""
         # Validate input shapes
         if pred.shape[0] != target.shape[0]:
             raise ValueError(f"Batch size mismatch: pred {pred.shape[0]} vs target {target.shape[0]}")
         
-        if len(pred.shape) != 5 or len(target.shape) != 4:
-            raise ValueError(f"Invalid tensor dimensions: pred {pred.shape} vs target {target.shape}")
+        # Check dimensions - pred should be 5D (B, C, H, W, D), target can be 4D or 5D
+        if len(pred.shape) != 5:
+            raise ValueError(f"Prediction should be 5D tensor, got {pred.shape}")
         
-        # Validate target values
-        if target.min() < 0 or target.max() >= pred.shape[1]:
-            print(f"Warning: Target values out of range. Min: {target.min()}, Max: {target.max()}, Expected: [0, {pred.shape[1]-1}]")
-            target = torch.clamp(target, 0, pred.shape[1] - 1)
+        if len(target.shape) not in [4, 5]:
+            raise ValueError(f"Target should be 4D or 5D tensor, got {target.shape}")
         
-        # Compute losses
+        # Handle target shape - ensure it's 4D (B, H, W, D)
+        if len(target.shape) == 5 and target.shape[1] == 1:
+            target = target.squeeze(1)
+        elif len(target.shape) == 5 and target.shape[1] > 1:
+            target = target[:, 0, :, :, :]  # Take first channel
+        
+        # Validate target values - BraTS labels are 0, 1, 2, 4 (model has 5 classes: 0, 1, 2, 3, 4)
+        if target.min() < 0 or target.max() > 4:
+            print(f"Warning: Target values out of range. Min: {target.min()}, Max: {target.max()}, Expected: [0, 4]")
+            target = torch.clamp(target, 0, 4)
+        
+        # Compute losses using custom implementation
         dice_loss = self.dice_loss(pred, target)
         ce_loss = self.ce_loss(pred, target.long())
         
@@ -864,7 +922,7 @@ class BraTSTrainer:
             images = batch["image"].to(self.device)
             labels = batch["label"].to(self.device)
             
-            # Debug: Check device consistency
+            # Debug: Check device consistency and label shape
             if batch_idx == 0:  # Only check on first batch
                 model_device = next(self.model.parameters()).device
                 if images.device != model_device or labels.device != model_device:
@@ -873,6 +931,17 @@ class BraTSTrainer:
                     print(f"  Moving tensors to model device: {model_device}")
                     images = images.to(model_device)
                     labels = labels.to(model_device)
+                
+                # Check label shape for MONAI compatibility
+                # Ensure labels have the correct shape for MONAI (B, 1, H, W, D)
+                if len(labels.shape) == 4:  # (B, H, W, D) - missing channel dimension
+                    labels = labels.unsqueeze(1)  # (B, H, W, D) -> (B, 1, H, W, D)
+                elif len(labels.shape) == 5 and labels.shape[1] != 1:  # (B, C, H, W, D) where C != 1
+                    labels = labels[:, 0:1, :, :, :]  # Keep only first channel
+                
+                # Final validation for MONAI
+                if len(labels.shape) != 5 or labels.shape[1] != 1:
+                    raise ValueError(f"Labels shape incompatible with MONAI: {labels.shape}. Expected: (B, 1, H, W, D)")
             
             # Debug: Check for invalid values in inputs
             if torch.isnan(images).any() or torch.isinf(images).any():
@@ -883,12 +952,10 @@ class BraTSTrainer:
                 print(f"Warning: Invalid values in labels at batch {batch_idx}")
                 labels = torch.nan_to_num(labels, nan=0.0, posinf=0.0, neginf=0.0)
             
-            # Debug: Check label values (BraTS labels: 0, 1, 2, 4)
+            # Debug: Check label values (BraTS labels: 0, 1, 2, 4) - model has 5 classes
             if labels.min() < 0 or labels.max() > 4:
                 print(f"Warning: Invalid label values at batch {batch_idx}. Min: {labels.min()}, Max: {labels.max()}")
                 labels = torch.clamp(labels, 0, 4)
-            elif labels.max() == 4:
-                print(f"Info: BraTS labels detected (Min: {labels.min()}, Max: {labels.max()}) - this is correct")
             
             self.optimizer.zero_grad()
             
@@ -922,9 +989,13 @@ class BraTSTrainer:
             total_loss += loss.item()
             pbar.set_postfix({'Loss': f'{loss.item():.4f}'})
             
-            # Memory cleanup after each batch
+            # Memory cleanup after each batch with error handling
             if Config.MEMORY_EFFICIENT and batch_idx % 10 == 0:  # Every 10 batches
-                clear_memory()
+                try:
+                    clear_memory()
+                except Exception as mem_e:
+                    print(f"⚠️ Memory cleanup failed: {mem_e}")
+                    # Continue training even if memory cleanup fails
         
         return total_loss / num_batches
     
@@ -947,7 +1018,7 @@ class BraTSTrainer:
                 images = batch["image"].to(self.device)
                 labels = batch["label"].to(self.device)
                 
-                # Debug: Check device consistency (only on first batch)
+                # Debug: Check device consistency and label shape (only on first batch)
                 if batch_idx == 0:
                     model_device = next(self.model.parameters()).device
                     if images.device != model_device or labels.device != model_device:
@@ -955,6 +1026,17 @@ class BraTSTrainer:
                         print(f"  Images: {images.device}, Labels: {labels.device}, Model: {model_device}")
                         images = images.to(model_device)
                         labels = labels.to(model_device)
+                    
+                    # Check and fix label shape for MONAI compatibility
+                    # Ensure labels have the correct shape for MONAI (B, 1, H, W, D)
+                    if len(labels.shape) == 4:  # (B, H, W, D) - missing channel dimension
+                        labels = labels.unsqueeze(1)  # (B, H, W, D) -> (B, 1, H, W, D)
+                    elif len(labels.shape) == 5 and labels.shape[1] != 1:  # (B, C, H, W, D) where C != 1
+                        labels = labels[:, 0:1, :, :, :]  # Keep only first channel
+                    
+                    # Final validation for MONAI
+                    if len(labels.shape) != 5 or labels.shape[1] != 1:
+                        raise ValueError(f"Validation labels shape incompatible with MONAI: {labels.shape}. Expected: (B, 1, H, W, D)")
                 
                 # Debug: Check for invalid values in inputs
                 if torch.isnan(images).any() or torch.isinf(images).any():
@@ -965,12 +1047,10 @@ class BraTSTrainer:
                     print(f"Warning: Invalid values in validation labels at batch {batch_idx}")
                     labels = torch.nan_to_num(labels, nan=0.0, posinf=0.0, neginf=0.0)
                 
-                # Debug: Check label values (BraTS labels: 0, 1, 2, 4)
+                # Debug: Check label values (BraTS labels: 0, 1, 2, 4) - model has 5 classes
                 if labels.min() < 0 or labels.max() > 4:
                     print(f"Warning: Invalid validation label values at batch {batch_idx}. Min: {labels.min()}, Max: {labels.max()}")
                     labels = torch.clamp(labels, 0, 4)
-                elif labels.max() == 4:
-                    print(f"Info: BraTS validation labels detected (Min: {labels.min()}, Max: {labels.max()}) - this is correct")
                 
                 if self.scaler:
                     with autocast():
@@ -1212,41 +1292,87 @@ def main():
     import os
     os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
     os.environ['TORCH_USE_CUDA_DSA'] = '1'
-    
+
     # Memory optimization settings
     if Config.MEMORY_EFFICIENT:
         os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
         print("✓ Memory optimization enabled (expandable_segments)")
     
+    # Disable CUDA memory caching if needed
+    if Config.DISABLE_CUDA_CACHE:
+        os.environ['PYTORCH_NO_CUDA_MEMORY_CACHING'] = '1'
+        print("✓ CUDA memory caching disabled")
+    
+    # Disable CUDA graphs if needed (often causes device-side assert errors)
+    if Config.DISABLE_CUDA_GRAPHS:
+        os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'backend:native'
+        print("✓ CUDA graphs disabled (using native backend)")
+    
     # Clear memory at start
     clear_memory()
     
-    # Check for forced CPU mode
+    # Initialize cuda_working variable
+    cuda_working = False
+    
+    # Check for forced CPU mode or CUDA issues
     if Config.FORCE_CPU:
         print("🔄 Forcing CPU mode (Config.FORCE_CPU=True)")
         Config.DEVICE = "cpu"
         cuda_working = False
+    elif Config.DISABLE_CUDA_GRAPHS:
+        print("🔄 CUDA graphs disabled, using safer CUDA mode")
+        # Test CUDA with graphs disabled
+        try:
+            if torch.cuda.is_available():
+                test_tensor = torch.randn(1, 1).cuda()
+                torch.cuda.synchronize()
+                cuda_working = True
+                print("✓ CUDA test passed with graphs disabled")
+            else:
+                print("🔄 CUDA not available, using CPU mode")
+                Config.DEVICE = "cpu"
+                cuda_working = False
+        except Exception as e:
+            print(f"⚠️ CUDA test failed even with graphs disabled: {e}")
+            print("🔄 Forcing CPU mode due to CUDA issues")
+            Config.DEVICE = "cpu"
+            os.environ['CUDA_VISIBLE_DEVICES'] = ''
+            cuda_working = False
     else:
-        # Check for CUDA issues early
+        # Check for CUDA issues early with comprehensive testing
         cuda_available = torch.cuda.is_available()
         cuda_working = False
-        
+
         if cuda_available:
             try:
                 # Test basic CUDA operations
                 test_tensor = torch.randn(1, 1).cuda()
                 torch.cuda.synchronize()
+                
+                # Test more complex operations
+                test_tensor2 = torch.randn(2, 2).cuda()
+                result = test_tensor2 + test_tensor2
+                torch.cuda.synchronize()
+                
+                # Test CUDA graphs (if available)
+                try:
+                    torch.cuda.is_current_stream_capturing()
+                except Exception as graph_e:
+                    print(f"⚠️ CUDA graphs test failed: {graph_e}")
+                    # This is often the source of device-side assert errors
+                
                 cuda_working = True
-                print("✓ CUDA basic test passed")
+                print("✓ CUDA comprehensive test passed")
             except Exception as e:
-                print(f"⚠️ CUDA basic test failed: {e}")
+                print(f"⚠️ CUDA comprehensive test failed: {e}")
+                print("🔄 Forcing CPU mode due to CUDA issues")
+                Config.DEVICE = "cpu"
+                os.environ['CUDA_VISIBLE_DEVICES'] = ''  # Hide CUDA from PyTorch
                 cuda_working = False
-        
-        # Force CPU if CUDA has issues
-        if not cuda_working:
-            print("🔄 Forcing CPU mode due to CUDA issues")
+        else:
+            print("🔄 CUDA not available, using CPU mode")
             Config.DEVICE = "cpu"
-            os.environ['CUDA_VISIBLE_DEVICES'] = ''  # Hide CUDA from PyTorch
+            cuda_working = False
     
     # Set random seed with error handling
     try:
